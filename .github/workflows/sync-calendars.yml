@@ -11,7 +11,8 @@ on:
       - "scripts/download_onedrive.py"
       - ".github/workflows/sync-calendars.yml"
   schedule:
-    - cron: '*/15 * * * *'
+    # Avoid the heavily used start of each hour; retain a 15-minute cadence.
+    - cron: '7,22,37,52 * * * *'
 
 permissions:
   contents: read
@@ -28,7 +29,7 @@ jobs:
 
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
 
     steps:
       - name: Check out repository
@@ -224,11 +225,54 @@ jobs:
           print("All publication files are ready")
           PY
 
+      # A rerun gets a different artifact name, so older attempts cannot collide.
       - name: Upload GitHub Pages files
         uses: actions/upload-pages-artifact@v3
         with:
+          name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
           path: public
 
       - name: Publish calendars
         id: deployment
+        continue-on-error: true
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Allow transient Pages errors to clear
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 30
+
+      - name: Retry publication once
+        id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Verify published score feed
+        run: |
+          python - <<'PY'
+          import json, time
+          from pathlib import Path
+          import requests
+
+          expected = json.loads(Path("public/site-data.json").read_text(encoding="utf-8"))
+          url = "https://sundaynightlights.github.io/SNL-Calendar-Hub/site-data.json"
+          for attempt in range(8):
+              try:
+                  response = requests.get(url, params={"verify": str(time.time_ns())},
+                                          headers={"Cache-Control": "no-cache"}, timeout=15)
+                  response.raise_for_status()
+                  published = response.json()
+                  if published.get("generatedAt") == expected.get("generatedAt") and published.get("regularSeason") == expected.get("regularSeason") and published.get("standings") == expected.get("standings"):
+                      print("Verified public scores and standings:", published["generatedAt"])
+                      break
+                  print("Waiting for the newly published feed to become visible")
+              except (requests.RequestException, ValueError) as exc:
+                  print("Feed verification retry:", type(exc).__name__)
+              if attempt < 7:
+                  time.sleep(10)
+          else:
+              raise SystemExit("New score feed not visible after publication")
+          PY
